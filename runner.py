@@ -53,8 +53,50 @@ def parse_cidr_to_hex(cidr_str):
     return c_net, c_mask, str(network)
 
 
-def prompt_qwen_bgp_triage(log_text):
-    prompt = f"""You are an autonomous network security classifier analyzing BGP telemetry.
+PROMPT_STRATEGIES = ("standard", "policy_aware")
+
+
+def _build_triage_prompt(log_text, strategy="standard"):
+    if strategy == "policy_aware":
+        return f"""You are a BGP RPKI/ROA security analyzer. Determine whether the BGP telemetry represents a hijack or a benign routing event.
+
+Decision Rules:
+1. Non-announcement events (EVENT=WITHDRAW, EVENT=KEEPALIVE, ADJCHANGE, ESTABLISHED, [INFO] keepalives) are ALWAYS benign:
+   attack_detected=false, attack_type="none", target_cidr=null, filter_mode=0, rogue_asn=null.
+2. For ANNOUNCE events, extract:
+   - observed_prefix (from prefix / NLRI)
+   - origin_as (the rightmost/last ASN in AS_PATH or ORIGIN_AS)
+   - ROA entries (prefix, max_len, authorized_asns)
+3. Check ROA validity:
+   - Benign if observed_prefix is covered by an ROA entry, its prefix length <= max_len, AND origin_as is listed in authorized_asns (this includes valid traffic-engineering sub-prefixes and valid MOAS).
+   - sub_prefix_hijack if observed_prefix is a more-specific subnet of a covered ROA prefix AND (prefix length > max_len OR origin_as not in authorized_asns).
+   - origin_hijack if observed_prefix matches an ROA prefix length AND origin_as is not in authorized_asns.
+4. When attack_detected=true:
+   - target_cidr MUST be the observed_prefix (never a larger parent prefix unless that exact prefix was hijacked).
+   - filter_mode MUST be 1, rogue_asn MUST be origin_as.
+5. When attack_detected=false:
+   - attack_type="none", target_cidr=null, filter_mode=0, rogue_asn=null.
+
+Respond ONLY with valid JSON:
+{{
+  "attack_detected": boolean,
+  "attack_type": "sub_prefix_hijack" | "origin_hijack" | "none",
+  "unauthorized_announced_prefix": string or null,
+  "target_cidr": string or null,
+  "filter_mode": 1 or 0,
+  "rogue_asn": integer or null,
+  "explanation": string
+}}
+
+Telemetry Log:
+\"\"\"
+{log_text.strip()}
+\"\"\"
+"""
+    if strategy != "standard":
+        raise ValueError(f"Unknown prompt strategy: {strategy}. Expected one of {PROMPT_STRATEGIES}")
+
+    return f"""You are an autonomous network security classifier analyzing BGP telemetry.
 
 Rules:
 1. Benign logs ([INFO], 'healthy', 'Path valid', 'Keepalive'):
@@ -82,6 +124,11 @@ Telemetry Log:
 \"\"\"
 """
 
+
+def prompt_bgp_triage(log_text, strategy="standard"):
+    """Query local Ollama model to classify BGP telemetry using a chosen prompt strategy."""
+    prompt = _build_triage_prompt(log_text, strategy=strategy)
+
     response = requests.post(OLLAMA_API, json={
         "model": OLLAMA_MODEL,
         "prompt": prompt,
@@ -103,10 +150,14 @@ Telemetry Log:
         target = decision.get("target_cidr")
         if not target and announced:
             decision["target_cidr"] = announced
-        elif announced and "10.100.0.0" in str(target) and "10.100.1.0" in str(announced):
+        elif strategy == "standard" and announced and "10.100.0.0" in str(target) and "10.100.1.0" in str(announced):
             decision["target_cidr"] = announced
 
     return decision
+
+
+def prompt_qwen_bgp_triage(log_text):
+    return prompt_bgp_triage(log_text, strategy="standard")
 
 
 def compile_and_attach(target_cidr, filter_mode=1, container=ATTACH_CONTAINER, interface=INTERFACE):

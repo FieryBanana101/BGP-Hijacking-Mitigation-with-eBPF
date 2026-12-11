@@ -91,15 +91,12 @@ class ExtendedDatasetAndReportTests(unittest.TestCase):
             res_file = root / "research.json"
             res_file.write_text(json.dumps({
                 "trials": [{
-                    "n_as": 6,
                     "method": "xdp_lpm",
                     "status": "passed",
                     "compile_s": 0.0,
                     "attach_s": 0.04,
                     "map_update_s": 0.003,
                     "deployment_s": 0.003,
-                    "convergence_s": 1.4,
-                    "blast_radius_pct": 100.0,
                     "baseline_mbps": 95.2,
                     "unaffected_mbps": 94.8,
                 }]
@@ -122,7 +119,6 @@ class ExtendedDatasetAndReportTests(unittest.TestCase):
             self.assertTrue((out_dir / "presentation_summary.json").exists())
             self.assertTrue((out_dir / "llm_summary.csv").exists())
             self.assertTrue((out_dir / "ebpf_methods.csv").exists())
-            self.assertTrue((out_dir / "as_scaling.csv").exists())
 
 
 if __name__ == "__main__":

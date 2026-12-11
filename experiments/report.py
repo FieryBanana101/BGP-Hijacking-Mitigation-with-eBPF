@@ -78,25 +78,7 @@ def aggregate_research_results(research_docs):
             "median_unaffected_mbps": _med("unaffected_mbps"),
         })
 
-    by_scale = []
-    scale_keys = sorted({(r.get("n_as"), r["method"]) for r in trials if r.get("n_as") is not None})
-    for n_as, method in scale_keys:
-        grp = [r for r in trials if r.get("n_as") == n_as and r["method"] == method and r.get("status") == "passed"]
-        if not grp:
-            continue
-        conv_vals = [r["convergence_s"] for r in grp if r.get("convergence_s") is not None]
-        blast_vals = [r["blast_radius_pct"] for r in grp if r.get("blast_radius_pct") is not None]
-        dep_vals = [r["deployment_s"] for r in grp if r.get("deployment_s") is not None]
-        by_scale.append({
-            "n_as": n_as,
-            "method": method,
-            "passed": len(grp),
-            "median_convergence_s": statistics.median(conv_vals) if conv_vals else None,
-            "median_blast_radius_pct": statistics.median(blast_vals) if blast_vals else None,
-            "median_deployment_s": statistics.median(dep_vals) if dep_vals else None,
-        })
-
-    return trials, by_method, by_scale
+    return trials, by_method
 
 
 def _fmt(val, digits=3, pct=False):
@@ -107,8 +89,8 @@ def _fmt(val, digits=3, pct=False):
     return f"{val:.{digits}f}"
 
 
-def render_markdown_tables(llm_summary, subtypes, subtype_rows, by_method, by_scale):
-    lines = ["# Experiment Summary Tables", ""]
+def render_markdown_tables(llm_summary, subtypes, subtype_rows, by_method):
+    lines = ["# Ringkasan Hasil Eksperimen", ""]
 
     if llm_summary:
         lines += [
@@ -153,26 +135,11 @@ def render_markdown_tables(llm_summary, subtypes, subtype_rows, by_method, by_sc
             )
         lines.append("")
 
-    if by_scale:
-        lines += [
-            "## 4. AS Topology Scaling Results",
-            "",
-            "| AS Count (N) | Method | Passed | Median Convergence (s) | Median Blast Radius (%) | Median Deploy (s) |",
-            "|---:|---|---:|---:|---:|---:|",
-        ]
-        for sc in by_scale:
-            lines.append(
-                f"| {sc['n_as']} | {sc['method']} | {sc['passed']} | "
-                f"{_fmt(sc['median_convergence_s'], 3)} | {_fmt(sc['median_blast_radius_pct'], 1)} | "
-                f"{_fmt(sc['median_deployment_s'], 4)} |"
-            )
-        lines.append("")
-
     return "\n".join(lines)
 
 
-def render_latex_tables(llm_summary, by_method, by_scale):
-    lines = ["% Auto-generated LaTeX summary tables (requires booktabs package)"]
+def render_latex_tables(llm_summary, by_method):
+    lines = ["% Tabel ringkasan otomatis (memerlukan paket booktabs)"]
     if llm_summary:
         lines += [
             "\\begin{table}[h]",
@@ -212,27 +179,10 @@ def render_latex_tables(llm_summary, by_method, by_scale):
             )
         lines += ["\\bottomrule", "\\end{tabular}", "\\end{table}", ""]
 
-    if by_scale:
-        lines += [
-            "\\begin{table}[h]",
-            "\\centering",
-            "\\caption{AS Topology Scaling Metrics}",
-            "\\begin{tabular}{rlrrr}",
-            "\\toprule",
-            "N (AS) & Method & Conv. (s) & Blast Radius (\\%) & Deploy (s) \\\\",
-            "\\midrule",
-        ]
-        for sc in by_scale:
-            meth = sc["method"].replace("_", "\\_")
-            lines.append(
-                f"{sc['n_as']} & {meth} & {_fmt(sc['median_convergence_s'], 3)} & "
-                f"{_fmt(sc['median_blast_radius_pct'], 1)} & {_fmt(sc['median_deployment_s'], 4)} \\\\"
-            )
-        lines += ["\\bottomrule", "\\end{tabular}", "\\end{table}", ""]
     return "\n".join(lines)
 
 
-def generate_charts(out_dir, llm_summary, subtypes, subtype_rows, by_method, by_scale):
+def generate_charts(out_dir, llm_summary, subtypes, subtype_rows, by_method):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -299,25 +249,6 @@ def generate_charts(out_dir, llm_summary, subtypes, subtype_rows, by_method, by_
             generated.append(p)
         plt.close(fig)
 
-    if by_scale:
-        fig, ax1 = plt.subplots(figsize=(8, 5))
-        ns = sorted({s["n_as"] for s in by_scale})
-        conv_by_n = [
-            statistics.median(s["median_convergence_s"] for s in by_scale if s["n_as"] == n and s["median_convergence_s"] is not None)
-            for n in ns
-        ]
-        ax1.plot(ns, conv_by_n, marker="o", color="tab:blue", label="Median BGP Convergence (s)")
-        ax1.set(xlabel="Number of Autonomous Systems (N)", ylabel="Convergence Time (s)",
-                title="BGP Hijack Propagation vs AS Count")
-        ax1.set_xticks(ns)
-        ax1.grid(True, alpha=0.3)
-        fig.tight_layout()
-        for ext in ("png", "svg"):
-            p = out_dir / f"as_scaling_curve.{ext}"
-            fig.savefig(p, dpi=180)
-            generated.append(p)
-        plt.close(fig)
-
     return generated
 
 
@@ -336,10 +267,10 @@ def main():
 
     args.output.mkdir(parents=True, exist_ok=True)
     _, llm_summary, subtypes, subtype_rows = aggregate_llm_results(llm_docs)
-    _, by_method, by_scale = aggregate_research_results(res_docs)
+    _, by_method = aggregate_research_results(res_docs)
 
-    md_text = render_markdown_tables(llm_summary, subtypes, subtype_rows, by_method, by_scale)
-    tex_text = render_latex_tables(llm_summary, by_method, by_scale)
+    md_text = render_markdown_tables(llm_summary, subtypes, subtype_rows, by_method)
+    tex_text = render_latex_tables(llm_summary, by_method)
     (args.output / "summary_tables.md").write_text(md_text, encoding="utf-8")
     (args.output / "summary_tables.tex").write_text(tex_text, encoding="utf-8")
     (args.output / "presentation_summary.json").write_text(
@@ -348,18 +279,16 @@ def main():
             "subtypes": subtypes,
             "subtype_accuracy": subtype_rows,
             "ebpf_methods": by_method,
-            "as_scaling": by_scale,
         }, indent=2),
         encoding="utf-8",
     )
     benchmark.write_csv(args.output / "llm_summary.csv", llm_summary)
     benchmark.write_csv(args.output / "subtype_accuracy.csv", subtype_rows)
     benchmark.write_csv(args.output / "ebpf_methods.csv", by_method)
-    benchmark.write_csv(args.output / "as_scaling.csv", by_scale)
 
     if not args.no_charts:
         try:
-            charts = generate_charts(args.output, llm_summary, subtypes, subtype_rows, by_method, by_scale)
+            charts = generate_charts(args.output, llm_summary, subtypes, subtype_rows, by_method)
             print(f"Generated {len(charts)} chart files in {args.output}")
         except ImportError:
             print("matplotlib not installed; wrote Markdown and LaTeX tables only.")

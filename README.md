@@ -1,299 +1,162 @@
-# Mitigasi BGP Hijacking Berbasis LLM Lokal & eBPF (Containerlab)
+# Mitigasi BGP Hijacking dengan eBPF
 
-Sistem mitigasi BGP Hijacking otonom berbasis **LLM lokal (Ollama)** dan **filter kernel Linux (`eBPF/XDP` & `TC`)** yang disimulasikan di **Containerlab (FRRouting)**.
+Proyek ini memuat prototipe mitigasi hijacking BGP yang dijalankan pada lab lokal Containerlab. `runner.py` membaca telemetri BGP, meminta klasifikasi ke model lokal melalui Ollama, lalu dapat memasang filter eBPF/XDP. Repo juga berisi harness untuk skenario uji sintetis dan benchmark klasifikasi.
 
-Repositori ini mencakup dua lapisan utama:
-1. **Prototipe Operasional (`bgp-lab`)** — agen `runner.py` dan harness `test.py` dengan topologi dasar 3-AS.
-2. **Suite Eksperimen Tugas Akhir** — dataset 60 skenario non-bocor (`scenarios_research.json`), benchmark multi-model LLM gratis & ablasi prompt, 5 varian penanganan BGP di kernel (`xdp_lpm`, `xdp_bgp_ctrl`, `tc_lpm`, `xdp_recompile`, `iptables`), generator topologi skala `N = 3, 4, 6, 8, 12` AS, serta generator grafik/tabel presentasi (`PNG`, `SVG`, `Markdown`, `LaTeX`).
+> Seluruh eksperimen di repo ini berjalan pada data sintetis atau lab lokal. Hasilnya bukan bukti bahwa sistem siap digunakan pada jaringan produksi.
 
----
+## Mulai dari sini
 
-## Arsitektur Sistem
+- Ingin memahami komponen dan alur sistem: baca [Peta kode](#peta-kode).
+- Ingin menjalankan prototipe Containerlab: ikuti [Lab 3-AS](#lab-containerlab-3-as).
+- Ingin mengukur klasifikasi model atau membaca hasil: lihat [Benchmark klasifikasi dan keluaran eksperimen](#benchmark-klasifikasi-dan-keluaran-eksperimen).
 
-```
-      +---------------------+               +---------------------+
-      |   Victim AS (100)   |               |  Attacker AS (666)  |
-      | Announce 10.100.0/16|               | Hijack 10.100.1/24  |
-      +----------+----------+               +----------+----------+
-                 |                                     |
-                 +------------------+------------------+
-                                    |
-                         +----------v----------+
-                         |  Transit ISP AS200  | <-- Data-Plane (xdp_lpm / tc_lpm / iptables)
-                         |  (Protector Node)   | <-- Control-Plane TCP/179 (xdp_bgp_ctrl)
-                         +----------+----------+
-                                    |
-          +-------------------------v-------------------------+
-          |        Telemetry -> LLM Triage -> Kernel BPF      |
-          |  1. FRR RIB/FIB, BMP, atau Syslog Feed            |
-          |  2. Ollama LLM (standard vs policy_aware ROA)     |
-          |  3. eBPF LPM Trie / BGP Parser / TC / XDP / Rule  |
-          +---------------------------------------------------+
-```
+## Peta kode
 
-### Variasi Penanganan BGP di Kernel (`ebpf/`)
+| Berkas/lokasi | Fungsi |
+|---|---|
+| `runner.py` | Agen utama. Menerima satu alert, berkas/stdin, atau memantau log container; memanggil Ollama untuk klasifikasi dan menyediakan fungsi pemasangan filter. |
+| `ebpf_template.c` | Program XDP berbasis makro yang dipakai jalur prototipe lama: parameter prefix dimasukkan saat kompilasi. |
+| `ebpf/manager.py` | Pengelola varian eBPF: kompilasi, pemuatan dan pemasangan program, pembaruan map, serta pembacaan statistik. |
+| `ebpf/xdp_lpm_filter.c` | Filter XDP IPv4 menggunakan LPM trie dan penghitung paket. |
+| `ebpf/xdp_bgp_parser.c` | Parser paket TCP/179 untuk mengenali pesan BGP dan menerapkan aturan peer. |
+| `ebpf/tc_lpm_filter.c` | Filter TC ingress berbasis LPM trie sebagai pembanding hook XDP. |
+| `topology.clab.yml` | Topologi Containerlab tiga router FRR: AS100 (korban), AS200 (transit), AS300 (peer/penyerang simulasi). |
+| `configs/AS*/` | Konfigurasi FRR dan daemon untuk masing-masing AS pada topologi tersebut. |
+| `test.py` | Harness prototipe. `--dry-run` menjalankan alur tanpa injeksi rute; `--live` menggunakan perintah FRR yang disimpan dalam skenario. |
+| `test_research.py` | Harness eksperimen live empat AS; saat `--prepare` membuat lab terpisah di `research/lab/`, lalu membandingkan XDP dan iptables. |
+| `scenarios.json` | Tiga input skenario prototipe, berisi label yang diharapkan, telemetri sintetis, dan perintah injeksi/withdraw untuk skenario live. |
+| `experiments/generate_dataset.py` | Generator deterministik dataset benchmark 60 skenario; menulis ulang `experiments/scenarios_research.json`. |
+| `experiments/scenarios_research.json` | Dataset benchmark yang dihasilkan: 30 serangan dan 30 kejadian benign dalam format JSON RIB, teks BMP, dan syslog. Nama `research` pada berkas ini adalah nama historis dataset. |
+| `experiments/benchmark.py` | Mengirim telemetri skenario ke fungsi triase di `runner.py`, menghitung metrik, dan menyimpan hasil per percobaan. Tidak memasang filter atau menginjeksikan rute. |
+| `experiments/report.py` | Menggabungkan hasil benchmark LLM dan berkas hasil eksperimen metode eBPF yang diberikan pengguna menjadi tabel/grafik presentasi. |
+| `experiments/test_benchmark.py`, `experiments/test_extended.py` | Pengujian unit offline untuk generator, metrik benchmark, dan ekspor laporan. |
 
-| Metode | Lokasi Hook | Mekanisme Kerja | Kelebihan untuk Analisis |
-|---|---|---|---|
-| `xdp_lpm` | XDP (`xdpgeneric`) sisi transit | Program dikompilasi **1x** dengan `BPF_MAP_TYPE_LPM_TRIE` + `PERCPU_ARRAY` counter; prefix diperbarui via `bpftool`. | Tanpa latensi kompilasi `clang` saat serangan; ada counter paket/byte kernel. |
-| `xdp_bgp_ctrl` | XDP sisi peering penyerang | Mem-parsing header BGP (TCP port `179`, marker `0xFF` 16-byte, `Type`: `OPEN`/`UPDATE`/`KEEPALIVE`) dan memblokir `UPDATE` dari peer nakal. | Proteksi **control-plane**; menjaga konektivitas subnet korban tetap hidup. |
-| `tc_lpm` | TC `clsact` ingress | `SEC("tc")` dengan `LPM_TRIE` dan per-CPU counter (`TC_ACT_SHOT`). | Pembanding hook TC vs XDP. |
-| `xdp_recompile` | XDP (`ebpf_template.c`) | Substitusi makro C + kompilasi `clang` ulang tiap kejadian serangan. | Baseline prototipe awal (mengukur overhead kompilasi). |
-| `iptables` | Netfilter `FORWARD` | Aturan `iptables -I FORWARD ... -j DROP`. | Baseline userspace/netfilter konvensional. |
+### Alur prototipe
 
----
+1. `test.py` atau `runner.py` mengambil teks telemetri.
+2. `runner.py` mengirim prompt ke Ollama lokal dan memvalidasi/mengolah respons.
+3. Pada jalur mitigasi, prefix yang dipilih diteruskan ke mekanisme filter. Prototipe `runner.py` memakai `ebpf_template.c`; `ebpf/manager.py` menyediakan jalur terpisah untuk varian precompiled dan TC.
 
-## Daftar Dependensi & Instalasi
+Benchmark `experiments/benchmark.py` hanya mengukur langkah klasifikasi. Ia tidak menguji propagasi BGP, keberhasilan pemasangan filter, atau throughput jaringan.
 
-### Status Lingkungan Host Saat Ini (Hasil Pengecekan)
-Pada host Ubuntu 24.04 ini:
-- **Sudah tersedia**: `containerlab`/`clab`, `docker`, `clang`, `llvm-strip`, `bpftool`, `ollama` (model `qwen2.5-coder:1.5b` sudah terunduh), Python `3.12` + `requests`.
-- **Perlu diinstal sebelum eksperimen lengkap**: **`iperf3`** (untuk trafik live `test_research.py` dan `scale_lab.py`), **`matplotlib`** (untuk grafik PNG/SVG), serta **model LLM Ollama tambahan** jika ingin membandingkan beberapa model.
+## Prasyarat
 
-### 1. Dependensi Sistem Operasi, eBPF, & Pengukuran Trafik
-
-```bash
-sudo apt update
-sudo apt install -y \
-  clang llvm gcc libbpf-dev linux-headers-$(uname -r) linux-libc-dev \
-  bpftool iproute2 util-linux iptables iperf3 iputils-ping \
-  python3 python3-venv python3-pip curl
-```
-
-> Catatan: Pada kernel baru Ubuntu, jika `bpftool` berasal dari paket kernel tools, gunakan `linux-tools-common linux-tools-$(uname -r)` apabila paket `bpftool` terpisah tidak ditemukan. Pastikan `which bpftool clang iperf3` semuanya berhasil.
-
-### 2. Containerlab & Docker Engine
-
-```bash
-bash -c "$(curl -sL https://get.containerlab.dev)"
-```
-
-Pastikan Docker Engine berjalan di Linux/WSL distro yang sama (bukan Docker Desktop yang berbeda PID namespace), dan tarik image FRRouting:
-
-```bash
-docker pull frrouting/frr:v8.4.1
-```
-
-### 3. Ollama & Model LLM Gratis (Ringan untuk CPU)
-
-Instal Ollama jika belum ada, lalu pastikan service aktif (`ollama serve` atau `sudo systemctl status ollama`):
-
-```bash
-curl -fsSL https://ollama.com/install.sh | sh
-```
-
-Untuk mesin **CPU-only (~8.7 GiB RAM bebas)**, gunakan preset ringan (`cpu-light`):
-
-```bash
-ollama pull qwen2.5:0.5b
-ollama pull qwen2.5-coder:1.5b
-ollama pull llama3.2:1b
-ollama pull gemma3:1b
-```
-
-Opsional (model 3B / reasoning — lebih lambat di CPU, bagus untuk perbandingan akurasi vs latensi):
-
-```bash
-ollama pull qwen2.5-coder:3b
-ollama pull llama3.2:3b
-ollama pull deepseek-r1:1.5b
-```
-
-### 4. Environment Python & Paket Grafik
+Untuk benchmark klasifikasi diperlukan Python 3, Ollama yang aktif, model yang sudah diunduh, serta paket `requests`. Grafik membutuhkan `matplotlib`.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python3 -m pip install -r requirements.txt
-python3 -m pip install -r experiments/requirements.txt
+python -m pip install -r requirements.txt
+python -m pip install -r experiments/requirements.txt
+ollama pull qwen2.5-coder:1.5b
 ```
 
-Isi dependensi Python:
-- [requirements.txt](requirements.txt): `requests==2.34.2`
-- [experiments/requirements.txt](experiments/requirements.txt): `-r ../requirements.txt` dan `matplotlib>=3.7,<4`
+Untuk lab Containerlab/eBPF, host Linux juga memerlukan Docker, Containerlab, FRR image, `clang`, `bpftool`, `iproute2`, `iptables`, hak akses yang sesuai, dan dukungan eBPF dari kernel. Pastikan Ollama dapat dijangkau dari lingkungan tempat Python dijalankan.
 
----
+## Lab Containerlab 3-AS
 
-## Struktur File Proyek
-
-| File / Direktori | Peran | Deskripsi |
-|---|---|---|
-| `runner.py` | **Agen Operasional** | Menerima telemetri live (`--monitor`, stdin, atau teks/file), memanggil Ollama (`standard` / `policy_aware`), dan memasang XDP. |
-| `topology.clab.yml` & `configs/` | **Lab Dasar 3-AS** | Topologi awal `bgp-lab` (`AS100`, `AS200`, `AS300`) beserta konfigurasi FRR. |
-| `test.py` & `scenarios.json` | **Harness Prototipe** | Pengujian cepat `--dry-run` dan injeksi `--live` untuk 3 skenario dasar. |
-| `ebpf_template.c` | **Template XDP Lama** | Kode C XDP berbasis makro yang dikompilasi ulang per kejadian (`xdp_recompile`). |
-| `ebpf/xdp_lpm_filter.c` | **eBPF LPM Trie** | Filter XDP pre-compiled berbasis `BPF_MAP_TYPE_LPM_TRIE` + counter per-CPU. |
-| `ebpf/xdp_bgp_parser.c` | **eBPF Parser BGP** | Inspeksi paket TCP/179 & header BGP 19-byte + blokir `UPDATE` dari peer nakal. |
-| `ebpf/tc_lpm_filter.c` | **eBPF TC LPM** | Varian `SEC("tc")` `clsact` ingress untuk perbandingan hook TC vs XDP. |
-| `ebpf/manager.py` | **Manajer BPF** | Kompilasi, load/pin via `bpftool`, update map LPM/peer, dan pembacaan counter per-CPU. |
-| `experiments/generate_dataset.py` | **Generator Dataset** | Menghasilkan 60 skenario non-bocor (`scenarios_research.json`). |
-| `experiments/scenarios_research.json` | **Dataset Penelitian** | 30 serangan & 30 trafik normal sulit (TE valid, MOAS valid, withdraw, keepalive) dalam format JSON/BMP/syslog. |
-| `experiments/benchmark.py` | **Benchmark LLM** | Evaluasi multi-model & ablasi prompt (`Accuracy`, `Macro-F1`, `FPR`, `Prefix Match`, latensi). |
-| `experiments/report.py` | **Ekspor Presentasi** | Menghasilkan `summary_tables.md`, `summary_tables.tex`, dan grafik `.png`/`.svg`. |
-| `test_research.py` & `research/README.md` | **Lab Validasi 4-AS** | Eksperimen 4-AS terisolasi (`bgp-research`) untuk perbandingan `xdp` vs `iptables` dengan `iperf3`. |
-
----
-
-## Panduan Menjalankan Semuanya
-
-### Langkah 1: Verifikasi Offline & Kompilasi eBPF (Tanpa `sudo` / Docker / Ollama)
-
-Pastikan seluruh unit test dan kompilasi seluruh program eBPF (`clang -target bpf`) lulus terlebih dahulu:
+Deploy topologi:
 
 ```bash
-python3 -m unittest \
-  experiments.test_benchmark \
-  experiments.test_extended \
-  research.test_harness \
-  research.test_scale -v
+sudo clab deploy -t topology.clab.yml
 ```
 
-### Langkah 2: Menjalankan Prototipe Awal (`bgp-lab`, 3-AS)
+Jalankan skenario sintetis tanpa injeksi rute:
 
-1. **Dry-run skenario dasar** (hanya butuh Ollama aktif):
-   ```bash
-   python3 test.py --dry-run
-   ```
-   Atau skenario spesifik:
-   ```bash
-   python3 test.py --scenario sub_prefix_hijack_basic --dry-run
-   ```
+```bash
+python3 test.py --dry-run
+```
 
-2. **Deploy lab dasar & uji live** (butuh `sudo` dan Docker):
-   ```bash
-   sudo clab deploy -t topology.clab.yml
-   sudo python3 test.py --live
-   ```
+Jalankan pengujian live setelah lab aktif (perintah live pada `scenarios.json` mengubah konfigurasi FRR):
 
-3. **Menjalankan agen mitigasi secara real-time (`runner.py`)**:
-   ```bash
-   # Mode monitor container AS200
-   sudo python3 runner.py --monitor clab-bgp-lab-AS200
+```bash
+sudo python3 test.py --live
+```
 
-   # Atau mode pipe / satu alert teks
-   tail -n 1 /var/log/frr/bgpd.log | sudo python3 runner.py
-   sudo python3 runner.py "BGP origin hijack detected! AS300 advertising unauthorized prefix 192.0.2.0/24"
-   ```
+Untuk menjalankan agen pada log container AS200 atau satu alert:
 
-4. **Bersihkan lab dasar setelah selesai**:
-   ```bash
-   sudo clab destroy -t topology.clab.yml
-   ```
+```bash
+sudo python3 runner.py --monitor clab-bgp-lab-AS200
+python3 runner.py "BGP UPDATE: prefix 10.100.1.0/24, origin AS300"
+```
 
----
+Hentikan lab setelah selesai:
 
-### Langkah 3: Eksperimen 1 — Variasi Model LLM Gratis & Ablasi Prompt
+```bash
+sudo clab destroy -t topology.clab.yml
+```
 
-1. **Regenerasi dataset (opsional, file `experiments/scenarios_research.json` sudah tersedia)**:
-   ```bash
-   python3 experiments/generate_dataset.py
-   ```
+## Benchmark klasifikasi dan keluaran eksperimen
 
-2. **Jalankan benchmark multi-model & dua strategi prompt (`standard` vs `policy_aware`)**:
-   ```bash
-   python3 experiments/benchmark.py \
-     --preset cpu-light \
-     --strategies standard policy_aware \
-     --scenarios experiments/scenarios_research.json \
-     --repeats 3 \
-     --notes "Ubuntu 24.04 CPU-only, 8 threads, 15 GiB RAM"
-   ```
+`experiments/benchmark.py` adalah perintah utama untuk menghasilkan seluruh keluaran benchmark: keputusan per percobaan, ringkasan metrik, dan grafik. Benchmark memakai fungsi triase dari `runner.py`, tetapi tidak memasang filter eBPF atau menginjeksikan rute.
 
-   Opsi penting:
-   - `--models qwen2.5-coder:1.5b llama3.2:1b`: memilih model secara eksplisit.
-   - `--preset cpu-3b` atau `--preset reasoning`: membandingkan kelas 3B atau `deepseek-r1:1.5b`.
-   - `--warmup 1`: 1 request pemanasan sebelum pengukuran (set `0` jika ingin mengukur cold-start loading model).
-   - `--no-charts`: jika menjalankan tanpa `matplotlib`.
+Dataset sudah tersedia. Untuk membuat ulang dataset 60 contoh secara deterministik:
 
-   Hasil tersimpan di `experiments/results/<timestamp>/` (`results.json`, `trials.csv`, `summary.csv`, `model_comparison.png/.svg`, `confusion_matrix.png`).
+```bash
+python3 experiments/generate_dataset.py
+```
 
----
+Perintah penuh untuk menjalankan perbandingan semua model dan strategi:
 
-### Langkah 4: Eksperimen 2 — Validasi Live 4-AS (`test_research.py`)
+```bash
+python3 experiments/benchmark.py \
+  --models qwen2.5:0.5b qwen2.5-coder:1.5b llama3.2:1b gemma3:1b deepseek-r1:1.5b \
+  --strategies standard policy_aware \
+  --scenarios experiments/scenarios_research.json \
+  --repeats 3
+```
 
-Untuk menjalankan benchmark 4-AS standar (`AS100`, `AS200`, `AS300`, `AS666`) membandingkan `xdp` vs `iptables`:
+Satu run penuh dari perintah tersebut mencakup 5 model kali 2 strategi kali 60 skenario kali 3 pengulangan, yaitu 1.800 percobaan, di luar permintaan warmup. Data yang menjadi sumber keluaran presentasi saat ini disimpan dalam dua folder: `experiments/results/cpu-light-model/` (empat model CPU ringan, selesai) dan `experiments/results/deepseek-model/` (Untuk percobaan model DeepSeek, hanya beberapa skenario policy aware yang disampel karena jika seluruhnya terlalu lama dalam waktu eksperimen, dan waktu eksperimen tidak cukup sebelumnya sesuai batas hardware percobaan, sehingga total terdapat 1.658 percobaan. Menjalankan perintah penuh membuat folder bertanggal baru.
+
+Semua tag model yang dipakai harus sudah tersedia di Ollama. `--repeats` menghitung pengulangan untuk setiap skenario, model, dan strategi. Nilai bawaan adalah 20; satu permintaan pemanasan per model tidak dihitung sebagai percobaan terukur. Skenario diacak dengan seed bawaan 42 dan model berjalan berurutan. Opsi penting: `--warmup 0` memasukkan pemuatan awal model ke pengukuran, `--preset cpu-light|cpu-3b|reasoning` memilih kumpulan model, `--output PATH` mengubah direktori hasil, dan `--no-charts` melewati pembuatan grafik. Untuk preset, unduh semua model terkait terlebih dahulu.
+
+Input benchmark terdiri dari:
+
+- `experiments/scenarios_research.json`: label benar, jenis/subjenis dan tingkat kesulitan skenario, format telemetri, serta isi telemetri sintetis. Generatornya ada di `experiments/generate_dataset.py`.
+- Tag model Ollama, strategi prompt (`standard` atau `policy_aware`), jumlah pengulangan, seed pengacakan, dan catatan mesin yang diberikan lewat argumen CLI.
+
+Setiap eksekusi benchmark membuat folder bertanggal di `experiments/results/<waktu-UTC>/`:
+
+| Keluaran | Isi |
+|---|---|
+| `scenarios.json` | Salinan input skenario yang dipakai; gunakan bersama hash dalam metadata untuk mengidentifikasi dataset. |
+| `results.json` | Metadata mesin/parameter, keputusan tiap percobaan, error, latensi, dan ringkasan metrik. |
+| `trials.csv` | Satu baris per percobaan, untuk inspeksi atau analisis spreadsheet. Error tetap dicatat dan dihitung sebagai klasifikasi salah. |
+| `summary.csv` | Ringkasan per model dan strategi: akurasi, precision/recall/F1, false-positive rate, kecocokan prefix, serta median/minimum/maksimum latensi. |
+| `model_comparison.png/.svg`, `confusion_matrix.png` | Visualisasi hasil klasifikasi dan latensi jika `matplotlib` tersedia. |
+
+`results.json` menyimpan metadata run, keputusan/error tiap percobaan, latensi, dan ringkasan. `trials.csv` berisi data mentah per percobaan; error tetap masuk penyebut akurasi sebagai prediksi salah. `summary.csv` memuat akurasi klasifikasi dan tipe, kecocokan prefix serangan, precision, recall, F1, false-positive rate, valid decision rate, serta rentang latensi.
+
+`valid_decision_rate` mengukur respons yang lolos validasi struktur dan konsistensi, bukan validitas JSON mentah saja. Latensi mencakup panggilan triase end-to-end melalui HTTP, parsing, dan pemrosesan di `runner.py`; angka tersebut bukan waktu inferensi model murni. Data pengulangan mengukur variasi pada dataset yang sama, bukan menambah keragaman skenario.
+
+`classification_accuracy` menghitung semua percobaan dan memasukkan error sebagai salah. `attack_prefix_accuracy` membandingkan prefix IPv4 yang dinormalisasi dan hanya menghitung skenario serangan. Matriks kebingungan mengecualikan respons error; jumlah error ditampilkan terpisah. Latensi ringkasan hanya memakai keputusan valid.
+
+Grafik satu run dapat dibuat ulang tanpa Ollama:
+
+```bash
+python3 experiments/benchmark.py --report experiments/results/NAMA_RUN/results.json
+```
+
+`experiments/presentation/` berisi berkas presentasi yang sudah tersimpan di repo, bukan jaminan hasil terbaru. Untuk membuat ringkasan presentasi dari hasil yang dipilih:
+
+```bash
+python3 experiments/report.py --llm-results experiments/results --output experiments/presentation
+```
+
+Tabel/grafik yang dibuat adalah olahan dari input yang diberikan. Berkas presentasi historis tidak otomatis berubah ketika benchmark dijalankan. Laporan metode eBPF memerlukan hasil eksperimen eBPF sebagai input dan tidak dihasilkan oleh benchmark klasifikasi.
+
+Harness empat AS memerlukan `iperf3` dan tool eBPF di host. Siapkan lab, deploy, jalankan satu repetisi, lalu bersihkan:
 
 ```bash
 python3 test_research.py --prepare
 sudo clab deploy -t research/lab/topology.clab.yml
-
-# Smoke test 1 repetisi dulu
 sudo python3 test_research.py --run --repeats 1 --seconds 5
-
-# Eksperimen penuh (20 repetisi per metode = 40 trial)
-sudo python3 test_research.py --run --repeats 20 --seconds 5
-
-# Bersihkan lab
 sudo clab destroy -t research/lab/topology.clab.yml
 ```
 
----
+Hasil eksperimen disimpan di `research/results/`. Direktori lab dan hasil dibangkitkan saat dijalankan.
 
-### Langkah 5: Eksperimen 3 — Variasi Penanganan BGP eBPF & Skala Jumlah AS (`N = 3, 4, 6, 8, 12`)
+## Batas interpretasi
 
-1. **Generate seluruh topologi skala AS**:
-   ```bash
-   python3 research/scale_lab.py --prepare --as-counts 3 4 6 8 12
-   ```
-   File topologi dihasilkan di `research/labs/as_<N>/topology.clab.yml`.
+Label dan telemetri benchmark bersifat sintetis. Hasil mengukur klasifikasi alert dan ekstraksi prefix dengan pemrosesan respons `runner.py`; hasil tidak membuktikan deteksi anomali BGP mandiri, containment paket, pemulihan rute, keberhasilan verifier eBPF, atau performa trafik. Pengulangan dataset tetap juga tidak cukup untuk menyimpulkan P99 atau generalisasi ke jaringan produksi.
 
-2. **Jalankan satu persatu untuk setiap nilai `N`** (agar RAM/CPU tidak habis karena menjalankan semua lab bersamaan):
-   ```bash
-   for N in 3 4 6 8 12; do
-     sudo clab deploy -t research/labs/as_${N}/topology.clab.yml
-     sudo python3 research/scale_lab.py \
-       --run \
-       --n-as ${N} \
-       --methods xdp_lpm xdp_bgp_ctrl tc_lpm xdp_recompile iptables \
-       --repeats 5 \
-       --seconds 5 \
-       --model qwen2.5-coder:1.5b
-     sudo clab destroy -t research/labs/as_${N}/topology.clab.yml
-   done
-   ```
-
-   > Catatan hak akses: Jika menggunakan Python `.venv`, jalankan dengan `sudo ./.venv/bin/python3 ...` agar library `requests` di virtual environment terbaca oleh `root`.
-
-   Hasil tersimpan di `research/results/scale_as<N>_<timestamp>/` (`results.json`, `trials.csv`).
-
----
-
-### Langkah 6: Generate Grafik & Tabel Siap Presentasi
-
-Setelah Eksperimen 1 dan/atau Eksperimen 3 selesai, gabungkan seluruh hasil menjadi grafik dan tabel Markdown + LaTeX:
-
-```bash
-python3 experiments/report.py \
-  --llm-results experiments/results \
-  --research-results research/results \
-  --output experiments/presentation
-```
-
-Output di `experiments/presentation/`:
-- `summary_tables.md` — tabel perbandingan model LLM, akurasi per subtype skenario, perbandingan 5 metode eBPF/netfilter, dan tabel skala jumlah AS.
-- `summary_tables.tex` — tabel LaTeX (`booktabs`) siap tempel ke laporan tugas akhir.
-- `llm_pareto.png/.svg` — kurva Akurasi vs Latensi Inferensi antar model & strategi prompt.
-- `llm_subtype_heatmap.png/.svg` — heatmap akurasi tiap model per tipe skenario (termasuk hard benign negatives).
-- `ebpf_variants_latency.png/.svg` — breakdown waktu `compile`, `attach`, dan `map_update` antar varian eBPF vs `iptables`.
-- `as_scaling_curve.png/.svg` — kurva waktu konvergensi BGP terhadap jumlah AS (`N`).
-
----
-
-## Troubleshooting & Pembersihan
-
-- **Lab gagal cleanup / state container kotor**:
-  ```bash
-  sudo clab destroy -t topology.clab.yml 2>/dev/null || true
-  sudo clab destroy -t research/lab/topology.clab.yml 2>/dev/null || true
-  for N in 3 4 6 8 12; do
-    sudo clab destroy -t research/labs/as_${N}/topology.clab.yml 2>/dev/null || true
-  done
-  ```
-- **Sisa pin eBPF map di `/sys/fs/bpf`**:
-  ```bash
-  sudo rm -rf /sys/fs/bpf/bgp_scale_*
-  ```
-- **Ollama timeout atau lambat di CPU**:
-  - Jalankan `ollama serve` terlebih dahulu dan pastikan tidak ada aplikasi berat lain memakan RAM.
-  - Uji satu model terlebih dahulu sebelum menjalankan `--preset cpu-light`.
-  - Jika memakai `sudo python3`, pastikan `OLLAMA_API` (`http://localhost:11434`) dapat diakses oleh proses `root`.

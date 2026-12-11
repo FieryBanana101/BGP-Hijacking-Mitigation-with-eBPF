@@ -1,2 +1,6 @@
-results/
+results/*
+!results/cpu-light-model/
+!results/cpu-light-model/**
+!results/deepseek-model/
+!results/deepseek-model/**
 __pycache__/

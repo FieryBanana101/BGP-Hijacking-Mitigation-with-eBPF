@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-Scalable BGP Hijacking Test Harness & Benchmarking Suite
-Automates attack simulation, telemetry injection, LLM evaluation,
-eBPF mitigation deployment, and end-to-end performance benchmarking.
-Loads scenarios dynamically from external JSON files.
+Harness uji prototipe mitigasi BGP hijacking.
+Menjalankan skenario, mengirim telemetri ke agen LLM, dan menguji pemasangan
+filter eBPF pada lab Containerlab.
 """
 
 import argparse

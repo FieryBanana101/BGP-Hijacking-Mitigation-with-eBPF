@@ -1,0 +1,66 @@
+% Auto-generated LaTeX summary tables (requires booktabs package)
+\begin{table}[h]
+\centering
+\caption{LLM BGP Telemetry Classification Benchmark}
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Strategy & Acc. & F1 & Prefix Acc. & FPR & Median Lat. (s) \\
+\midrule
+qwen2.5:0.5b & standard & 3.9\% & 0.000 & 0.0\% & 0.0\% & 4.077 \\
+qwen2.5:0.5b & policy\_aware & 22.2\% & 0.714 & 41.1\% & 100.0\% & 4.638 \\
+qwen2.5-coder:1.5b & standard & 57.8\% & 0.686 & 25.6\% & 76.7\% & 7.454 \\
+qwen2.5-coder:1.5b & policy\_aware & 56.1\% & 0.694 & 90.0\% & 80.7\% & 9.668 \\
+llama3.2:1b & standard & 33.3\% & 0.000 & 0.0\% & 0.0\% & 4.959 \\
+llama3.2:1b & policy\_aware & 50.0\% & 0.000 & 0.0\% & 0.0\% & 3.802 \\
+gemma3:1b & standard & 5.0\% & 0.000 & 0.0\% & 0.0\% & 6.404 \\
+gemma3:1b & policy\_aware & 32.2\% & 0.652 & 31.1\% & 78.0\% & 7.116 \\
+deepseek-r1:1.5b & standard & 31.7\% & 0.667 & 18.9\% & 79.6\% & 26.563 \\
+deepseek-r1:1.5b & policy\_aware & 36.8\% & 0.720 & 45.0\% & 37.5\% & 24.225 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Kernel Enforcement Variant Deployment Latency}
+\begin{tabular}{lrrrrr}
+\toprule
+Method & Passed & Compile (s) & Attach (s) & Map Upd. (s) & Deploy (s) \\
+\midrule
+xdp\_lpm & 22/27 & 0.0000 & 0.0140 & 0.0044 & 0.0044 \\
+xdp\_bgp\_ctrl & 26/27 & 0.0000 & 0.0141 & 0.0041 & 0.0041 \\
+tc\_lpm & 22/27 & 0.0000 & 0.0077 & 0.0030 & 0.0030 \\
+xdp\_recompile & 21/26 & 0.0346 & 0.0096 & N/A & 0.0444 \\
+iptables & 20/26 & N/A & N/A & N/A & 0.0021 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{AS Topology Scaling Metrics}
+\begin{tabular}{rlrrr}
+\toprule
+N (AS) & Method & Conv. (s) & Blast Radius (\%) & Deploy (s) \\
+\midrule
+3 & xdp\_bgp\_ctrl & 0.859 & 100.0 & 0.0038 \\
+4 & iptables & 0.595 & 100.0 & 0.0021 \\
+4 & tc\_lpm & 0.596 & 100.0 & 0.0029 \\
+4 & xdp\_bgp\_ctrl & 0.598 & 100.0 & 0.0039 \\
+4 & xdp\_lpm & 0.600 & 100.0 & 0.0041 \\
+4 & xdp\_recompile & 0.601 & 100.0 & 0.0437 \\
+6 & iptables & 0.829 & 100.0 & 0.0021 \\
+6 & tc\_lpm & 0.832 & 100.0 & 0.0045 \\
+6 & xdp\_bgp\_ctrl & 0.822 & 100.0 & 0.0049 \\
+6 & xdp\_lpm & 0.833 & 100.0 & 0.0045 \\
+6 & xdp\_recompile & 0.837 & 100.0 & 0.0606 \\
+8 & tc\_lpm & 1.057 & 100.0 & 0.0026 \\
+8 & xdp\_bgp\_ctrl & 1.026 & 100.0 & 0.0043 \\
+8 & xdp\_lpm & 1.079 & 100.0 & 0.0028 \\
+8 & xdp\_recompile & 1.059 & 100.0 & 0.0398 \\
+12 & tc\_lpm & 1.499 & 100.0 & 0.0030 \\
+12 & xdp\_bgp\_ctrl & 1.519 & 100.0 & 0.0049 \\
+12 & xdp\_lpm & 1.536 & 100.0 & 0.0055 \\
+\bottomrule
+\end{tabular}
+\end{table}
